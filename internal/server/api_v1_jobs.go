@@ -351,6 +351,7 @@ func (s *Server) listTransferJobFiles(c *gin.Context) {
 			"size":       f.Size,
 			"state":      f.State,
 			"last_error": f.LastError,
+			"note":       f.Note,
 		})
 	}
 	next := ""

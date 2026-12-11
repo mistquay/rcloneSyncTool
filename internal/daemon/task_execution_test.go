@@ -162,8 +162,15 @@ func mockRclone() {
 			_ = os.Chtimes(to, info.ModTime(), info.ModTime())
 			copied += info.Size()
 			count++
+			// Log lines mirror rclone v1.75 --use-json-log output.
+			mockLog(logFile, map[string]any{"level": "info", "msg": "Copied (new)", "size": info.Size(), "object": name, "objectType": "*local.Object", "source": "operations/copy.go:380"})
 			if args[0] == "move" {
 				_ = os.Remove(from)
+				mockLog(logFile, map[string]any{"level": "info", "msg": "Deleted", "object": name, "objectType": "*local.Object", "source": "operations/operations.go:581"})
+			}
+			if _, e := os.Stat(filepath.Join(root, "steal-dest")); e == nil {
+				// A downstream scraper takes the file as soon as it lands.
+				_ = os.Remove(to)
 			}
 			if _, e := os.Stat(filepath.Join(root, "add-source-once")); e == nil {
 				_ = os.Remove(filepath.Join(root, "add-source-once"))
@@ -194,6 +201,18 @@ func mockRclone() {
 	default:
 		mockDie(fmt.Errorf("unsupported mock command: %s", args[0]))
 	}
+}
+func mockLog(p string, entry map[string]any) {
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		mockDie(err)
+	}
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		mockDie(err)
+	}
+	defer f.Close()
+	entry["time"] = time.Now().Format(time.RFC3339Nano)
+	json.NewEncoder(f).Encode(entry)
 }
 func mockStats(p string, bytes int64, files int) {
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {

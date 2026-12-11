@@ -20,7 +20,8 @@ func (s *Supervisor) executeTask(ctx context.Context, job store.TransferJob, spe
 	started := time.Now()
 	bytes := job.BytesDone
 	var donePaths []string
-	err := s.performTask(ctx, &job, spec, settings, port, &bytes, &donePaths)
+	notes := map[string]string{}
+	err := s.performTask(ctx, &job, spec, settings, port, &bytes, &donePaths, notes)
 	status := store.TransferStatusDone
 	message := ""
 	if err != nil {
@@ -53,7 +54,7 @@ func (s *Supervisor) executeTask(ctx context.Context, job store.TransferJob, spe
 		},
 	}
 	speed := float64(max(int64(0), bytes-job.BytesDone)) / max(1.0, time.Since(started).Seconds())
-	if e := s.st.CompleteTask(final, job.JobID, status, bytes, speed, message, donePaths, result); e != nil {
+	if e := s.st.CompleteTaskNoted(final, job.JobID, status, bytes, speed, message, donePaths, notes, result); e != nil {
 		log.Printf("task %s: save result: %v", job.JobID, e)
 	}
 	if job.CallbackURL != "" {
@@ -61,13 +62,16 @@ func (s *Supervisor) executeTask(ctx context.Context, job store.TransferJob, spe
 	}
 }
 
-func (s *Supervisor) performTask(ctx context.Context, job *store.TransferJob, spec TransferSpec, settings store.RuntimeSettings, port int, bytes *int64, donePaths *[]string) error {
+func (s *Supervisor) performTask(ctx context.Context, job *store.TransferJob, spec TransferSpec, settings store.RuntimeSettings, port int, bytes *int64, donePaths *[]string, notes map[string]string) error {
 	rule := effectiveRule(*spec.RuleSnapshot, spec)
 	jobDir := filepath.Join(filepath.Dir(settings.LogDir), "jobs", job.RuleID, job.JobID)
 	if err := os.MkdirAll(jobDir, 0o755); err != nil {
 		return err
 	}
 	if !rule.AtomicPublish {
+		if spec.Operation == "move" {
+			return s.performMoveTask(ctx, job, spec, rule, settings, port, jobDir, bytes, donePaths, notes)
+		}
 		if _, err := sourceUnchanged(ctx, rule, settings, spec.Files, false); err != nil {
 			return err
 		}
@@ -92,23 +96,7 @@ func (s *Supervisor) performTask(ctx context.Context, job *store.TransferJob, sp
 		if verifyErr == nil {
 			*donePaths = verifiedPaths(spec.Files, entries)
 		}
-		if spec.Operation == "move" {
-			present, sourceErr := sourceUnchanged(ctx, rule, settings, spec.Files, true)
-			if sourceErr != nil {
-				return sourceErr
-			}
-			pending := map[string]bool{}
-			for _, p := range present {
-				pending[p] = true
-			}
-			var moved []string
-			for _, p := range *donePaths {
-				if !pending[p] {
-					moved = append(moved, p)
-				}
-			}
-			*donePaths = moved
-		} else if _, sourceErr := sourceUnchanged(ctx, rule, settings, spec.Files, false); sourceErr != nil {
+		if _, sourceErr := sourceUnchanged(ctx, rule, settings, spec.Files, false); sourceErr != nil {
 			*donePaths = nil
 			return sourceErr
 		}
@@ -262,6 +250,109 @@ func (s *Supervisor) performTask(ctx context.Context, job *store.TransferJob, sp
 	}
 	job.Phase = "completed"
 	return s.st.SetTaskPhase(ctx, job.JobID, job.Phase, job.StagePath)
+}
+
+// performMoveTask runs a non-atomic move. Downstream tools may take a file out
+// of the destination seconds after it lands, so a file whose source is gone is
+// accepted when either the destination still holds it with the same size or
+// the task's rclone logs prove rclone copied it and deleted the source. A
+// source that vanished without such proof still fails the task.
+func (s *Supervisor) performMoveTask(ctx context.Context, job *store.TransferJob, spec TransferSpec, rule store.Rule, settings store.RuntimeSettings, port int, jobDir string, bytes *int64, donePaths *[]string, notes map[string]string) error {
+	presentList, err := sourceUnchanged(ctx, rule, settings, spec.Files, true)
+	if err != nil {
+		return err
+	}
+	present := pathSet(presentList)
+	var remaining []store.TransferJobFile
+	for _, f := range spec.Files {
+		if present[f.Path] {
+			remaining = append(remaining, f)
+		}
+	}
+	if len(remaining) < len(spec.Files) {
+		// A restarted or retried task: an earlier attempt may already have
+		// moved some files. Only proven moves are skipped.
+		ev, err := s.taskMoveEvidence(ctx, *job)
+		if err != nil {
+			return err
+		}
+		var entries map[string]lsjsonEntry
+		for _, f := range spec.Files {
+			if !present[f.Path] && !ev.proven(f) {
+				// An unreadable (e.g. not yet created) destination simply
+				// offers no proof; the file then stays unexplained.
+				entries, _ = listDestination(ctx, rule, settings)
+				break
+			}
+		}
+		if _, _, unexplained := settleMoveFiles(spec.Files, present, entries, ev); len(unexplained) > 0 {
+			return fmt.Errorf("源文件在任务执行期间消失：%s", unexplained[0])
+		}
+	}
+	var res jobResult
+	if len(remaining) > 0 {
+		list, err := writeTaskFileList(jobDir, remaining)
+		if err != nil {
+			return err
+		}
+		worker := &ruleWorker{st: s.st, rule: rule, jr: s.jobs}
+		job.Phase = "copying"
+		if err := s.st.SetTaskPhase(ctx, job.JobID, job.Phase, ""); err != nil {
+			return err
+		}
+		res = worker.runWithMetrics(ctx, settings, port, list, job.LogPath, job.JobID)
+		*bytes += res.BytesDone
+	}
+	if res.Err == nil {
+		job.Phase = "verifying"
+		if err := s.st.SetTaskPhase(ctx, job.JobID, job.Phase, ""); err != nil {
+			return err
+		}
+	}
+	entries, verifyErr := listDestination(ctx, rule, settings)
+	if verifyErr != nil {
+		entries = nil
+	}
+	presentList, err = sourceUnchanged(ctx, rule, settings, spec.Files, true)
+	if err != nil {
+		return err
+	}
+	ev, err := s.taskMoveEvidence(ctx, *job)
+	if err != nil {
+		return err
+	}
+	done, moved, _ := settleMoveFiles(spec.Files, pathSet(presentList), entries, ev)
+	*donePaths = done
+	for p, note := range moved {
+		notes[p] = note
+	}
+	complete := len(done) == len(spec.Files)
+	if res.Err != nil {
+		// rclone also exits non-zero when it cannot set the modification time
+		// of a directory the downstream tool already moved away. Once every
+		// file is accounted for the move itself succeeded; cancellation never
+		// counts as success.
+		if !complete || ctx.Err() != nil || errors.Is(res.Err, errTerminatedByUser) || errors.Is(res.Err, errTerminatedBySignal) {
+			return res.Err
+		}
+		log.Printf("task %s: rclone reported %v, but every file is verified or proven moved", job.JobID, redactMessage(res.Err.Error()))
+	}
+	if !complete {
+		if verifyErr != nil {
+			return verifyErr
+		}
+		return fmt.Errorf("任务尚未完成：已验证 %d/%d 个文件", len(done), len(spec.Files))
+	}
+	job.Phase = "completed"
+	return s.st.SetTaskPhase(ctx, job.JobID, job.Phase, "")
+}
+
+func pathSet(paths []string) map[string]bool {
+	set := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		set[p] = true
+	}
+	return set
 }
 
 func writeTaskFileList(dir string, files []store.TransferJobFile) (string, error) {

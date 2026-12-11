@@ -31,6 +31,7 @@ func (s *Store) migrateTaskLifecycle(ctx context.Context) error {
 			{"mod_time", "TEXT NOT NULL DEFAULT ''"},
 			{"group_key", "TEXT NOT NULL DEFAULT ''"},
 			{"source_path", "TEXT NOT NULL DEFAULT ''"},
+			{"note", "TEXT NOT NULL DEFAULT ''"},
 		},
 	}
 	for table, cols := range columns {

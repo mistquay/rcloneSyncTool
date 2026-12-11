@@ -71,8 +71,8 @@
       for(const file of this.files.values()){
         const transfer=this.transfers.get(file.Path);
         const state=file.State==='done'?'done':transfer?'running':file.State==='failed'?'failed':'pending';
-        const text=file.State==='done'?'已验证完成':transfer?'传输中':file.State==='failed'?'待重试':'待整组完成';
-        const signature=JSON.stringify([file.Size,file.State,file.LastError,transfer?.bytes,transfer?.speed,transfer?.eta]);
+        const text=file.State==='done'?(file.Note?'已完成（'+file.Note+'）':'已验证完成'):transfer?'传输中':file.State==='failed'?'待重试':'待整组完成';
+        const signature=JSON.stringify([file.Size,file.State,file.LastError,file.Note,transfer?.bytes,transfer?.speed,transfer?.eta]);
         let node=old.get(file.Path);
         if(!node||node.dataset.signature!==signature){
           node=document.createElement('div');node.className='app-file-row';node.dataset.filePath=file.Path;node.dataset.signature=signature;

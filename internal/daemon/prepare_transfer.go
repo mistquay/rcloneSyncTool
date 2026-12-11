@@ -11,7 +11,9 @@ import (
 	"115togd/internal/store"
 )
 
-func prepareTransfer(ctx context.Context, rule store.Rule, spec TransferSpec, settings store.RuntimeSettings) (TransferSpec, error) {
+// moved, when non-nil, holds rclone log evidence from earlier attempts of a
+// non-atomic move; files it proves moved may be absent from the source.
+func prepareTransfer(ctx context.Context, rule store.Rule, spec TransferSpec, settings store.RuntimeSettings, moved moveEvidence) (TransferSpec, error) {
 	effective := effectiveRule(rule, spec)
 	if rule.SrcKind == "local" && !withinLocalRoot(rule.SrcLocalRoot, effective.SrcLocalRoot) {
 		return spec, errors.New("源目录无法验证或越出规则根目录")
@@ -57,6 +59,15 @@ func prepareTransfer(ctx context.Context, rule store.Rule, spec TransferSpec, se
 		}
 		for _, f := range requested {
 			e, ok := catalog[f.Path]
+			if !ok && moved != nil && !rule.AtomicPublish && spec.Operation == "move" && moved.proven(f) {
+				// An earlier attempt already moved this file (proven by its
+				// rclone log). Keep the frozen manifest entry; execution
+				// settles it without copying it again.
+				f.SourcePath = path.Join(spec.SourceSubpath, f.Path)
+				f.GroupKey, _ = store.FileGroupKey(rule, f.SourcePath)
+				spec.Files = append(spec.Files, f)
+				continue
+			}
 			if !ok {
 				return spec, fmt.Errorf("源文件不存在或被规则过滤：%s", f.Path)
 			}

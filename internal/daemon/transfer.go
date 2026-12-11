@@ -140,7 +140,14 @@ func (s *Supervisor) prepareAndRunTask(ctx context.Context, job store.TransferJo
 		return
 	}
 	if !spec.Prepared {
-		spec, err = prepareTransfer(ctx, frozen, spec, settings)
+		var moved moveEvidence
+		if spec.Operation == "move" && !frozen.AtomicPublish && job.RetryOf != "" {
+			if moved, err = s.taskMoveEvidence(ctx, job); err != nil {
+				fail(err)
+				return
+			}
+		}
+		spec, err = prepareTransfer(ctx, frozen, spec, settings, moved)
 		if err != nil {
 			fail(err)
 			return

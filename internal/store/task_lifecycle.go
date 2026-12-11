@@ -156,6 +156,12 @@ func recordUsage(ctx context.Context, tx *sql.Tx, jobID string, bytes int64, at 
 // CompleteTask settles the immutable manifest, source index, quota and job
 // together. done means the destination was verified (and move removed source).
 func (s *Store) CompleteTask(ctx context.Context, jobID, status string, bytes int64, speed float64, message string, done []string, result any) error {
+	return s.CompleteTaskNoted(ctx, jobID, status, bytes, speed, message, done, nil, result)
+}
+
+// CompleteTaskNoted is CompleteTask with per-file notes for done files, such
+// as a move proven by the rclone log after a downstream tool took the file.
+func (s *Store) CompleteTaskNoted(ctx context.Context, jobID, status string, bytes int64, speed float64, message string, done []string, notes map[string]string, result any) error {
 	encoded, err := json.Marshal(result)
 	if err != nil {
 		return err
@@ -172,11 +178,11 @@ func (s *Store) CompleteTask(ctx context.Context, jobID, status string, bytes in
 	if status == TransferStatusDone {
 		remaining = "done"
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE transfer_job_files SET state=?,last_error=? WHERE job_id=?`, remaining, message, jobID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE transfer_job_files SET state=?,last_error=?,note='' WHERE job_id=?`, remaining, message, jobID); err != nil {
 		return err
 	}
 	for _, p := range done {
-		if _, err := tx.ExecContext(ctx, `UPDATE transfer_job_files SET state='done',last_error='' WHERE job_id=? AND path=?`, jobID, p); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE transfer_job_files SET state='done',last_error='',note=? WHERE job_id=? AND path=?`, notes[p], jobID, p); err != nil {
 			return err
 		}
 	}

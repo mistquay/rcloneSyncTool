@@ -90,6 +90,9 @@ type TransferJobFile struct {
 	ModTime    string
 	GroupKey   string
 	SourcePath string
+	// Note qualifies a settled state, e.g. a done file a downstream tool
+	// already took out of the destination.
+	Note string
 }
 
 const transferJobColumns = `job_id, rule_id, COALESCE(origin,''), transfer_mode, status,
@@ -478,7 +481,7 @@ func (s *Store) ListTransferJobFiles(
 		limit = 200
 	}
 	rows, err := s.db.QueryContext(ctx, `
-SELECT job_id, path, size, state, last_error, mod_time, group_key, source_path
+SELECT job_id, path, size, state, last_error, mod_time, group_key, source_path, note
 FROM transfer_job_files
 WHERE job_id=? AND path > ?
 ORDER BY path ASC
@@ -491,7 +494,7 @@ LIMIT ?
 	var out []TransferJobFile
 	for rows.Next() {
 		var f TransferJobFile
-		if err := rows.Scan(&f.JobID, &f.Path, &f.Size, &f.State, &f.LastError, &f.ModTime, &f.GroupKey, &f.SourcePath); err != nil {
+		if err := rows.Scan(&f.JobID, &f.Path, &f.Size, &f.State, &f.LastError, &f.ModTime, &f.GroupKey, &f.SourcePath, &f.Note); err != nil {
 			return nil, err
 		}
 		out = append(out, f)
